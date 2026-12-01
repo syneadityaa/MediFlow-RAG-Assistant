@@ -1,6 +1,8 @@
 
 """MediFlow RAG API using hosted Gemini embeddings."""
 
+import asyncio
+import logging
 import os
 import secrets
 from contextlib import asynccontextmanager
@@ -16,6 +18,8 @@ from pydantic import BaseModel, Field
 from src.rag_pipeline import RAGPipeline
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
 
 KB_DIR = Path(__file__).parent / "knowledge_base"
 
@@ -77,7 +81,6 @@ class GeminiEmbedder:
 
         vectors = np.vstack(all_vectors)
 
-        # Normalize so FAISS inner-product search behaves like cosine similarity.
         norms = np.linalg.norm(vectors, axis=1, keepdims=True)
 
         if np.any(norms == 0):
@@ -94,32 +97,61 @@ class GeminiEmbedder:
         return self._embed(texts, "RETRIEVAL_QUERY")
 
 
+async def initialize_pipeline(app: FastAPI):
+    """Build the RAG index without blocking FastAPI startup."""
+
+    try:
+        logger.info("Starting background RAG initialization...")
+
+        api_key = os.getenv("GEMINI_API_KEY")
+
+        if not api_key:
+            raise RuntimeError("GEMINI_API_KEY is not configured.")
+
+        embedder = GeminiEmbedder(api_key)
+
+        pipeline = RAGPipeline(
+            KB_DIR,
+            embedder=embedder,
+        )
+
+        logger.info("Generating knowledge-base embeddings...")
+
+        await asyncio.to_thread(pipeline.build_index)
+
+        app.state.pipeline = pipeline
+        app.state.ready = True
+
+        logger.info("RAG knowledge base initialized successfully.")
+
+    except Exception:
+        app.state.initialization_error = True
+        logger.exception("RAG initialization failed.")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    api_key = os.getenv("GEMINI_API_KEY")
+    app.state.pipeline = None
+    app.state.ready = False
+    app.state.initialization_error = False
 
-    if not api_key:
-        raise RuntimeError("GEMINI_API_KEY is not configured.")
-
-    # Use hosted embeddings instead of loading local PyTorch/Sentence Transformers.
-    embedder = GeminiEmbedder(api_key)
-
-    pipeline = RAGPipeline(
-        KB_DIR,
-        embedder=embedder,
+    # Start indexing in the background instead of blocking server startup.
+    initialization_task = asyncio.create_task(
+        initialize_pipeline(app)
     )
 
-    pipeline.build_index()
-
-    app.state.pipeline = pipeline
+    logger.info("FastAPI startup completed; RAG initialization is running.")
 
     yield
+
+    if not initialization_task.done():
+        initialization_task.cancel()
 
 
 app = FastAPI(
     title="MediFlow RAG API",
     description="Documentation assistant API for MediFlow",
-    version="1.1.0",
+    version="1.2.0",
     lifespan=lifespan,
 )
 
@@ -148,6 +180,24 @@ def verify_service_token(
         )
 
 
+def get_ready_pipeline(request: Request):
+    """Return the pipeline only after indexing has completed."""
+
+    if request.app.state.initialization_error:
+        raise HTTPException(
+            status_code=503,
+            detail="RAG initialization failed. Check service logs.",
+        )
+
+    if not request.app.state.ready:
+        raise HTTPException(
+            status_code=503,
+            detail="RAG knowledge base is initializing. Try again shortly.",
+        )
+
+    return request.app.state.pipeline
+
+
 class ChatRequest(BaseModel):
     question: str = Field(min_length=1, max_length=1000)
     history: list[dict[str, str]] = Field(
@@ -157,10 +207,18 @@ class ChatRequest(BaseModel):
 
 
 @app.get("/health")
-def health():
+def health(request: Request):
+    if request.app.state.initialization_error:
+        return {
+            "status": "error",
+            "service": "MediFlow RAG API",
+            "ready": False,
+        }
+
     return {
-        "status": "ok",
+        "status": "ok" if request.app.state.ready else "initializing",
         "service": "MediFlow RAG API",
+        "ready": request.app.state.ready,
     }
 
 
@@ -169,7 +227,7 @@ def documents(
     request: Request,
     _: None = Depends(verify_service_token),
 ):
-    pipeline = request.app.state.pipeline
+    pipeline = get_ready_pipeline(request)
 
     return {
         "documents": pipeline.list_documents()
@@ -190,7 +248,7 @@ def chat(
             detail="Gemini API key is not configured.",
         )
 
-    pipeline = request.app.state.pipeline
+    pipeline = get_ready_pipeline(request)
 
     result = pipeline.answer(
         question=payload.question,
