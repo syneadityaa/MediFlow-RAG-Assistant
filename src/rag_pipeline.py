@@ -1,3 +1,4 @@
+
 """MediFlow RAG pipeline: retrieve grounded project context and generate answers."""
 
 import os
@@ -17,7 +18,6 @@ MEDICAL_REFUSAL = (
     "diagnosis, treatment or medication advice. Please consult a qualified doctor."
 )
 
-# Keep the model supplied at launch (GEMINI_MODEL) first. These are fallbacks.
 DEFAULT_MODELS = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
 
 FLOWCHART_OPEN = "<FLOWCHART>"
@@ -141,6 +141,20 @@ class RAGPipeline:
         self.store = VectorStore()
         self.documents: list[dict] = []
 
+    # ---------- embedding helpers ----------
+
+    def _embed_documents(self, texts):
+        """Use document-specific embedding when the injected embedder supports it."""
+        if hasattr(self.embedder, "embed_documents"):
+            return self.embedder.embed_documents(texts)
+        return self.embedder.embed(texts)
+
+    def _embed_query(self, texts):
+        """Use query-specific embedding when the injected embedder supports it."""
+        if hasattr(self.embedder, "embed_query"):
+            return self.embedder.embed_query(texts)
+        return self.embedder.embed(texts)
+
     # ---------- indexing ----------
 
     def build_index(self) -> int:
@@ -157,7 +171,8 @@ class RAGPipeline:
         if self.embedder is None:
             self.embedder = Embedder()
 
-        self.store.build(chunks, self.embedder.embed([c["text"] for c in chunks]))
+        embeddings = self._embed_documents([c["text"] for c in chunks])
+        self.store.build(chunks, embeddings)
         return len(chunks)
 
     def list_documents(self) -> list[str]:
@@ -167,13 +182,14 @@ class RAGPipeline:
 
     def retrieve(self, question: str, history=None) -> list[dict]:
         query = question
-        # Very short follow-ups borrow the preceding user question for retrieval.
+
         if history and len(question.split()) < 6:
             previous = [m["content"] for m in history if m.get("role") == "user"]
             if previous:
                 query = f"{previous[-1]} {question}"
 
-        return self.store.search(self.embedder.embed([query])[0], k=self.top_k)
+        query_embedding = self._embed_query([query])[0]
+        return self.store.search(query_embedding, k=self.top_k)
 
     # ---------- generation ----------
 
@@ -184,7 +200,6 @@ class RAGPipeline:
         client = genai.Client(api_key=api_key)
         configured_model = os.getenv("GEMINI_MODEL")
         models = ([configured_model] if configured_model else []) + DEFAULT_MODELS
-        # Keep the list unique while preserving priority.
         models = list(dict.fromkeys(model for model in models if model))
 
         last_error = None
@@ -205,8 +220,6 @@ class RAGPipeline:
             except Exception as exc:
                 last_error = exc
                 message = str(exc).lower()
-                # Move to another model when this model is missing or temporarily
-                # unavailable. Other errors (for example authentication) are surfaced.
                 retryable_model_error = any(
                     marker in message
                     for marker in (
@@ -242,7 +255,6 @@ class RAGPipeline:
             if cleaned:
                 steps.append(cleaned)
 
-        # A diagram needs at least two supported steps and is kept intentionally compact.
         if len(steps) < 2:
             return answer, []
         return answer, steps[:7]
@@ -255,7 +267,6 @@ class RAGPipeline:
         if not question:
             return _result("Please type a question.")
 
-        # Friendly, common conversation does not need retrieval or a Gemini request.
         small_talk = _small_talk_response(question)
         if small_talk:
             return _result(small_talk)
